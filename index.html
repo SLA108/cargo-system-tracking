@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>货运行程工作台</title>
+  <title>AI货运行程工作台</title>
   <style>
     :root {
       --bg: #eef1f0; --surface: #fff; --text: #1e2a28; --muted: #5c6b68;
@@ -1326,9 +1326,75 @@
       var labels=mode==='sea'?['集运中','已装柜／等待开船','已确认开船','已到港','清关／提柜完成','末端派送','已签收']:['待航班／国内运输','航班已起飞','航班已落地','清关中','货物已提取／清关完成','末端派送','已签收'];
       return {mode:mode,stage:stage,label:labels[stage],matched:matched,vessel:vessel,planned:planned,sailedAt:sailedAt,portEta:portEta};
     }
+    // V2: OpenAI normalization is advisory. Geography remains deterministic and country-bounded.
+    var cargoAiResults=Object.create(null), cargoAiPending=Object.create(null);
+    function cargoAiKey(s){return String(s.number||s.batchId||'')+'|'+String(s.trace||s.traceText||'');}
+    // AI is invoked ONLY by an explicit manual refresh, never by opening a page/map.
+    function cargoAiApplyCache(data){
+      cargoAiResults=Object.create(null);
+      var cache=(data&&data.aiCache)||{};
+      (data&&data.shipments||[]).forEach(function(s){
+        var id=String(s.number||s.batchId||'');
+        var entry=cache[id];
+        if(entry && entry.traceHash===hashCargoText(cargoAiKey(s)) && entry.data){
+          cargoAiResults[cargoAiKey(s)]=entry.data;
+        }
+      });
+    }
+    async function cargoAiManualRefresh(data){
+      var ships=(data.shipments||[]).filter(function(s){return !s.archived;});
+      var cache=data.aiCache||{};
+      var changed=ships.filter(function(s){
+        var raw=String(s.trace||s.traceText||'');
+        var id=String(s.number||s.batchId||'');
+        return raw.length>=10 && (!cache[id] || cache[id].traceHash!==hashCargoText(cargoAiKey(s)));
+      });
+      var ok=0,errors=[];
+      // Sequential calls avoid burst charges and simplify failure reporting.
+      for(var i=0;i<changed.length;i++){
+        var s=changed[i], key=cargoAiKey(s), id=String(s.number||s.batchId||'');
+        try{
+          var res=await fetch('/api/ai',{method:'POST',headers:{'Content-Type':'application/json'},credentials:'same-origin',body:JSON.stringify({transport:classifyTransport(s),trace:String(s.trace||s.traceText||'')})});
+          var obj=await res.json();if(!res.ok||!obj.ok||!obj.data)throw Error(obj.error||'AI API failed');
+          var result=await new Promise(function(resolve,reject){
+            google.script.run.withSuccessHandler(resolve).withFailureHandler(reject).saveAiLogisticsCacheFromWeb(id,key,obj.data);
+          });
+          if(!result||!result.saved)throw Error(result&&result.reason||'缓存保存失败');
+          cache[id]={traceHash:hashCargoText(key),data:obj.data};
+          cargoAiResults[key]=obj.data;ok++;
+        }catch(err){errors.push(id+': '+String(err.message||err));}
+      }
+      data.aiCache=cache;
+      if(shipViewMode==='map'&&cargoMap)drawSelectedCargoRoute();
+      return {changed:changed.length,saved:ok,errors:errors};
+    }
+    function hashCargoText(t){var h=2166136261;for(var i=0;i<t.length;i++){h^=t.charCodeAt(i);h=Math.imul(h,16777619);}return (h>>>0).toString(36);}
+    function cargoAiRoadPoint(s){
+      var ai=cargoAiResults[cargoAiKey(s)];if(!ai||!ai.confirmed_country||ai.confidence==='low')return null;
+      var c=ai.confirmed_country;
+      var routes={
+        CN:[[31.2,121.5],[38.1,106.1],[43.9,87.6],[44.2,80.4]],
+        KZ:[[43.3,76.9],[46.8,74.5],[49.2,68.3],[51.2,61.0]],
+        RU:[[51.5,59.9],[53.2,55.9],[54.7,48.4],[55.7,37.6],[54.8,32.4]],
+        BY:[[53.9,30.3],[53.9,27.6],[53.7,24.1]],
+        LV:[[56.5,27.4],[56.9,24.1]],LT:[[55.0,26.0],[54.7,24.0]],
+        PL:[[53.3,23.0],[54.35,18.65]]};
+      var path=routes[c];if(!path)return null;
+      // Never advance into the next country without a confirmed border-crossing event.
+      var t=String(ai.confirmed_event_time||'').match(/^(20\d{2})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})$/);
+      var start=t?Date.UTC(+t[1],+t[2]-1,+t[3],+t[4]-8,+t[5],+t[6]):Date.now();
+      var days=Math.max(0,(Date.now()-start)/86400000);
+      var typical={CN:5,KZ:4,RU:5,BY:2,LV:1.5,LT:1.5,PL:2}[c]||4;
+      var f=Math.min(.92,days/typical),position=f*(path.length-1),i=Math.min(path.length-2,Math.floor(position)),frac=position-i;
+      var lat=path[i][0]+(path[i+1][0]-path[i][0])*frac,lng=path[i][1]+(path[i+1][1]-path[i][1])*frac;
+      // The last confirmed city is a reference, not an asserted live location.
+      var names={CN:'中国',KZ:'哈萨克斯坦',RU:'俄罗斯',BY:'白俄罗斯',LV:'拉脱维亚',LT:'立陶宛',PL:'波兰'};
+      return {lat:lat,lng:lng,place:(names[c]||c)+'境内 · 路线估算（'+Math.round(f*100)+'%）',precision:'AI识别国家；按时间估算该国境内位置，非GPS',ai:ai};
+    }
     function cargoVehiclePoint(s, template){
       var mode=classifyTransport(s);
       if(mode==='road'){
+        var aiPoint=cargoAiRoadPoint(s);if(aiPoint)return aiPoint;
         var events=cargoTraceEvents(s), latest=null;
         events.forEach(function(ev){var stage=cargoRoadStageIndex(ev.text);if(stage>=0)latest={stage:stage,ts:ev.ts,text:ev.text};});
         var statusStage=cargoRoadStageIndex(s.status);
@@ -1434,10 +1500,12 @@
       var eta=cargoShipmentEta(s), goods=s.goods||[], trace=String(s.trace||'').trim();
       var num=String(s.number||'未填写运单号');
       var phase=point.phase||cargoTransportStage(s);
+      var ai=cargoAiResults[cargoAiKey(s)];
+      var aiHtml=ai?'<div class="cargo-popup-row"><b>AI 摘要：</b>'+esc(ai.summary_zh||'')+'</div><div class="cargo-popup-row">AI 识别：'+esc(ai.stage||'')+' · '+esc(ai.confirmed_country||'国家未确认')+' · 置信度 '+esc(ai.confidence||'')+'</div>':'<div class="cargo-popup-row">AI 分析：等待结果或暂不可用（地图使用原有规则）</div>';
       var phaseHtml=phase?'<div class="cargo-popup-row">物流阶段：'+esc(phase.label)+'</div>'+(phase.vessel?'<div class="cargo-popup-row">船名航次：'+esc(phase.vessel)+'</div>':'')+(phase.planned?'<div class="cargo-popup-row">计划信息：'+esc(phase.planned)+'</div>':''):'';
       var summary='<div class="cargo-vehicle-popup"><div class="cargo-popup-heading">'+emoji+' '+esc(num)+'</div>'
         +'<div class="cargo-popup-row">运输：'+esc(mode==='sea'?'海运':mode==='air'?'空运':'卡航')+' · 批次：'+esc(s.batchId||'未提供')+'</div>'+'<div class="cargo-popup-row">货代：'+esc(s.nickname||'未填写')+' · 总单位：'+esc(s.boxes===0||s.boxes?s.boxes:'未填写')+'</div>'
-        +phaseHtml
+        +phaseHtml+aiHtml
         +'<div class="cargo-popup-row">最新状态：'+esc(shortLabel(s.status||'暂无状态',130))+'</div>'
         +'<div class="cargo-popup-row">'+shipmentEventTimeHtml(s)+'</div>'
         +'<div class="cargo-popup-row">参考地点：'+esc(point.place)+'</div>'
@@ -1970,6 +2038,7 @@
     function renderAll(data) {
       renderMonthlySummary(data);
       state = data;
+      cargoAiApplyCache(data);
       document.getElementById('updated').textContent = '更新时间（华沙）：'+(data.updatedAt||'—');
       renderStats(data.stats);
       var newGoodBatch=document.getElementById('g-batch');
@@ -2127,7 +2196,15 @@
 
     document.getElementById('refresh-tracking').addEventListener('click', function(){
       var btn=this, msg=document.getElementById('refresh-msg');btn.disabled=true;msg.textContent='正在刷新物流，请稍候…';msg.className='msg';
-      google.script.run.withSuccessHandler(function(data){btn.disabled=false;renderAll(data);msg.className='msg ok';msg.textContent='刷新完成';}).withFailureHandler(function(e){btn.disabled=false;msg.className='msg err';msg.textContent=e.message||String(e);}).refreshTrackingFromWeb();
+      google.script.run.withSuccessHandler(async function(data){
+        renderAll(data);msg.textContent='物流刷新完成，正在检查 AI 缓存…';
+        try{
+          var result=await cargoAiManualRefresh(data);
+          msg.className=result.errors.length?'msg err':'msg ok';
+          msg.textContent='物流刷新完成 · AI 需分析 '+result.changed+' 张 · 已缓存 '+result.saved+' 张'+(result.errors.length?' · 失败：'+result.errors.join('；'):'');
+        }catch(e){msg.className='msg err';msg.textContent='物流刷新完成，但 AI 分析失败：'+(e.message||e);}
+        finally{btn.disabled=false;}
+      }).withFailureHandler(function(e){btn.disabled=false;msg.className='msg err';msg.textContent=e.message||String(e);}).refreshTrackingFromWeb();
     });
     document.getElementById('hourly-refresh').addEventListener('change', function(){
       var box=this, val=box.checked, msg=document.getElementById('refresh-msg');box.disabled=true;
